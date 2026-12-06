@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 from datetime import datetime, timedelta, timezone
 
 from fastapi import FastAPI, HTTPException, Request
@@ -14,6 +15,7 @@ BUTTON_REPLIES = {
     "action=month_summary": "本月總覽",
     "action=today_hours": "本日總工時",
 }
+PUNCH_TEXT = re.compile(r"(上班打卡|下班打卡)(?:囉)?[!！。~～]*")
 TAIPEI_TIME = timezone(timedelta(hours=8))
 
 
@@ -94,8 +96,13 @@ def handle_event(event: dict) -> str | None:
         message = event.get("message")
         if isinstance(message, dict) and message.get("type") == "text":
             text = message.get("text")
-            # LINE's text message limit is 5,000 UTF-16 code units.
             if isinstance(text, str) and text:
+                punch = PUNCH_TEXT.fullmatch(text.strip())
+                if punch:
+                    if punch[1] == "上班打卡":
+                        return clock_in(event)
+                    return clock_out(event)
+                # LINE's text message limit is 5,000 UTF-16 code units.
                 return text.encode("utf-16-le")[:10000].decode("utf-16-le", errors="ignore")
 
     return None

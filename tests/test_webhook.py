@@ -107,9 +107,9 @@ class WebhookTests(unittest.TestCase):
         }]).status_code, 200)
         self.reply.assert_awaited_once_with(TOKEN, "test-reply", text)
 
-    def test_typed_punch_commands_only_echo(self):
+    def test_unrelated_text_only_echoes(self):
         with patch("builtins.print") as output:
-            for text in ("上班打卡", "下班打卡", "action=clock_in", "action=clock_out"):
+            for text in ("我忘了上班打卡", "上班打卡還是下班打卡？", "action=clock_in"):
                 with self.subTest(text=text):
                     self.assertEqual(self.post([{
                         "type": "message",
@@ -118,6 +118,25 @@ class WebhookTests(unittest.TestCase):
                     }]).status_code, 200)
                     self.reply.assert_awaited_with(TOKEN, "test-reply", text)
         output.assert_not_called()
+
+    def test_text_punch_commands(self):
+        for text, label, action in (
+            ("上班打卡", "上班打卡", "clock_in"),
+            (" 上班打卡囉～ ", "上班打卡", "clock_in"),
+            ("下班打卡", "下班打卡", "clock_out"),
+            ("下班打卡囉！", "下班打卡", "clock_out"),
+        ):
+            with self.subTest(text=text), patch("builtins.print") as output:
+                self.assertEqual(self.post([{
+                    "type": "message",
+                    "replyToken": "test-reply",
+                    "message": {"type": "text", "text": text},
+                }]).status_code, 200)
+                self.reply.assert_awaited_with(
+                    TOKEN, "test-reply", f"連線測試成功：收到「{label}」指令。"
+                )
+                output.assert_called_once()
+                self.assertEqual(json.loads(output.call_args.args[0])["action"], action)
 
     def test_ignored_events(self):
         self.assertEqual(self.post([
