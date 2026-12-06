@@ -11,12 +11,9 @@ app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 logger = logging.getLogger(__name__)
 REPLY_URL = "https://api.line.me/v2/bot/message/reply"
 BUTTON_REPLIES = {
-    "action=clock_in": "上班打卡",
-    "action=clock_out": "下班打卡",
     "action=month_summary": "本月總覽",
     "action=today_hours": "本日總工時",
 }
-CLOCK_ACTIONS = {"action=clock_in": "clock_in", "action=clock_out": "clock_out"}
 TAIPEI_TIME = timezone(timedelta(hours=8))
 
 
@@ -40,15 +37,7 @@ async def send_reply(access_token: str, reply_token: str, text: str) -> None:
         raise HTTPException(502, "LINE reply failed")
 
 
-def log_attendance(event: dict) -> None:
-    postback = event.get("postback")
-    if event.get("type") != "postback" or not isinstance(postback, dict):
-        return
-    data = postback.get("data")
-    action = CLOCK_ACTIONS.get(data) if isinstance(data, str) else None
-    if action is None:
-        return
-
+def log_attendance(event: dict, action: str, label: str) -> None:
     source = event.get("source")
     user_id = source.get("userId") if isinstance(source, dict) else None
     user_ref = (
@@ -69,7 +58,7 @@ def log_attendance(event: dict) -> None:
     record = {
         "event": "attendance_punch",
         "action": action,
-        "label": BUTTON_REPLIES[data],
+        "label": label,
         "punched_at": punched_at.isoformat(timespec="milliseconds") if punched_at else None,
         "received_at": received_at.isoformat(timespec="milliseconds"),
         "user_ref": user_ref,
@@ -79,10 +68,24 @@ def log_attendance(event: dict) -> None:
     print(json.dumps(record, ensure_ascii=False))
 
 
-def reply_text(event: dict) -> str | None:
+def clock_in(event: dict) -> str:
+    log_attendance(event, action="clock_in", label="上班打卡")
+    return "連線測試成功：收到「上班打卡」指令。"
+
+
+def clock_out(event: dict) -> str:
+    log_attendance(event, action="clock_out", label="下班打卡")
+    return "連線測試成功：收到「下班打卡」指令。"
+
+
+def handle_event(event: dict) -> str | None:
     if event.get("type") == "postback":
         postback = event.get("postback")
         data = postback.get("data") if isinstance(postback, dict) else None
+        if data == "action=clock_in":
+            return clock_in(event)
+        if data == "action=clock_out":
+            return clock_out(event)
         label = BUTTON_REPLIES.get(data) if isinstance(data, str) else None
         if label:
             return f"連線測試成功：收到「{label}」指令。"
@@ -127,11 +130,10 @@ async def webhook(request: Request):
     for event in events:
         if not isinstance(event, dict) or event.get("mode") == "standby":
             continue
-        log_attendance(event)
+        text = handle_event(event)
         reply_token = event.get("replyToken")
         if not isinstance(reply_token, str) or not reply_token:
             continue
-        text = reply_text(event)
         if text is None:
             continue
         access_token = getattr(env, "LINE_CHANNEL_ACCESS_TOKEN", None)

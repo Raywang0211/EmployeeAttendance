@@ -107,6 +107,18 @@ class WebhookTests(unittest.TestCase):
         }]).status_code, 200)
         self.reply.assert_awaited_once_with(TOKEN, "test-reply", text)
 
+    def test_typed_punch_commands_only_echo(self):
+        with patch("builtins.print") as output:
+            for text in ("上班打卡", "下班打卡", "action=clock_in", "action=clock_out"):
+                with self.subTest(text=text):
+                    self.assertEqual(self.post([{
+                        "type": "message",
+                        "replyToken": "test-reply",
+                        "message": {"type": "text", "text": text},
+                    }]).status_code, 200)
+                    self.reply.assert_awaited_with(TOKEN, "test-reply", text)
+        output.assert_not_called()
+
     def test_ignored_events(self):
         self.assertEqual(self.post([
             {"type": "follow", "replyToken": "test-reply"},
