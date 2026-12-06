@@ -10,3 +10,8 @@ required = ["LINE_CHANNEL_SECRET", "LINE_CHANNEL_ACCESS_TOKEN"]
 enabled = true
 head_sampling_rate = 1
 invocation_logs = true
+
+[[rules]]
+type = "Text"
+globs = ["id.json"]
+fallthrough = true

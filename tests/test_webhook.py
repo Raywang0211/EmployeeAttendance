@@ -12,6 +12,8 @@ from src.main import REPLY_URL, app, send_reply
 
 SECRET = "local-test-secret"
 TOKEN = "local-test-access-token"
+USER_ID = "test-line-user"
+ADMIN_ID = "test-line-admin"
 
 
 async def app_with_bindings(scope, receive, send):
@@ -32,8 +34,15 @@ class WebhookTests(unittest.TestCase):
         mock = patch("src.main.send_reply", new_callable=AsyncMock)
         self.reply = mock.start()
         self.addCleanup(mock.stop)
+        sync = patch("src.main.append_attendance", new_callable=AsyncMock, return_value=True)
+        self.sync = sync.start()
+        self.addCleanup(sync.stop)
+        roles = patch("src.main.LINE_ROLES", {USER_ID: "usr", ADMIN_ID: "admin"})
+        roles.start()
+        self.addCleanup(roles.stop)
 
     def post(self, events):
+        events = [{"source": {"userId": USER_ID}, **event} for event in events]
         body = json.dumps({"events": events}, ensure_ascii=False).encode()
         return self.client.post(
             "/webhook", content=body, headers={"x-line-signature": sign(body)}
@@ -56,6 +65,68 @@ class WebhookTests(unittest.TestCase):
                 ).status_code, 401)
         self.reply.assert_not_called()
 
+    def test_unauthorized_and_missing_id_cannot_punch(self):
+        punch = {
+            "type": "postback",
+            "postback": {"data": "action=clock_in"},
+            "replyToken": "test-reply",
+        }
+        unauthorized_text = {
+            **punch,
+            "type": "message",
+            "message": {"type": "text", "text": "測試"},
+            "source": {"userId": "unknown"},
+        }
+        with patch("builtins.print") as output:
+            self.assertEqual(self.post([
+                {**punch, "source": {"userId": "unknown"}},
+                {**punch, "source": {"type": "group", "groupId": "test-group"}},
+                unauthorized_text,
+            ]).status_code, 200)
+        output.assert_not_called()
+        self.sync.assert_not_awaited()
+        self.assertEqual(self.reply.await_count, 3)
+        for request in self.reply.await_args_list:
+            self.assertEqual(request.args, (TOKEN, "test-reply", "只限ray公司使用"))
+
+    def test_admin_can_use_the_system(self):
+        self.assertEqual(self.post([{
+            "type": "message",
+            "source": {"userId": ADMIN_ID},
+            "message": {"type": "text", "text": "測試"},
+            "replyToken": "test-reply",
+        }]).status_code, 200)
+        self.reply.assert_awaited_once_with(TOKEN, "test-reply", "測試")
+
+    def test_my_id_is_available_to_unlisted_users_in_private_chat(self):
+        user_id = "unlisted-user"
+        for command in (
+            {"type": "message", "message": {"type": "text", "text": "確認我的ID"}},
+            {"type": "postback", "postback": {"data": "action=my_id"}},
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.post([{
+                    **command,
+                    "source": {"type": "user", "userId": user_id},
+                    "replyToken": "test-reply",
+                }]).status_code, 200)
+                self.reply.assert_awaited_with(
+                    TOKEN, "test-reply", f"你的 LINE 使用者 ID：{user_id}"
+                )
+
+    def test_my_id_does_not_disclose_id_in_shared_chats(self):
+        for chat_type in ("group", "room"):
+            with self.subTest(chat_type=chat_type):
+                self.assertEqual(self.post([{
+                    "type": "message",
+                    "message": {"type": "text", "text": "確認我的ID"},
+                    "source": {"type": chat_type, "userId": USER_ID},
+                    "replyToken": "test-reply",
+                }]).status_code, 200)
+                self.reply.assert_awaited_with(
+                    TOKEN, "test-reply", "請在官方帳號的一對一聊天室使用「確認我的ID」。"
+                )
+
     def test_buttons(self):
         for action, label in (
             ("clock_in", "上班打卡"), ("clock_out", "下班打卡"),
@@ -67,7 +138,11 @@ class WebhookTests(unittest.TestCase):
                     "postback": {"data": f"action={action}"},
                 }]).status_code, 200)
                 self.reply.assert_awaited_with(
-                    TOKEN, "test-reply", f"連線測試成功：收到「{label}」指令。"
+                    TOKEN, "test-reply", (
+                        f"連線測試成功：收到「{label}」指令，已記錄到 Google 試算表。"
+                        if action in ("clock_in", "clock_out")
+                        else f"連線測試成功：收到「{label}」指令。"
+                    )
                 )
 
     def test_logs_only_verified_punches(self):
@@ -98,6 +173,11 @@ class WebhookTests(unittest.TestCase):
         self.assertEqual(logs[0]["user_ref"], logs[1]["user_ref"])
         self.assertNotIn("test-line-user", lines[0])
         self.assertNotIn("test-reply", lines[0])
+        self.assertEqual(self.sync.await_count, 2)
+        _, user_ref, timestamp, label = self.sync.await_args_list[0].args
+        self.assertEqual(user_ref, logs[0]["user_ref"])
+        self.assertEqual(timestamp.isoformat(), "2026-01-01T08:00:00+08:00")
+        self.assertEqual(label, "上班打卡")
 
     def test_echo(self):
         text = "打卡測試\n🙂"
@@ -133,10 +213,41 @@ class WebhookTests(unittest.TestCase):
                     "message": {"type": "text", "text": text},
                 }]).status_code, 200)
                 self.reply.assert_awaited_with(
-                    TOKEN, "test-reply", f"連線測試成功：收到「{label}」指令。"
+                    TOKEN, "test-reply", f"連線測試成功：收到「{label}」指令，已記錄到 Google 試算表。"
                 )
                 output.assert_called_once()
                 self.assertEqual(json.loads(output.call_args.args[0])["action"], action)
+
+    def test_punch_logs_and_replies_without_google_settings(self):
+        from src.google_sheets import append_attendance
+
+        self.sync.side_effect = append_attendance
+        with patch("builtins.print") as output:
+            self.assertEqual(self.post([{
+                "type": "message",
+                "replyToken": "test-reply",
+                "message": {"type": "text", "text": "下班打卡"},
+            }]).status_code, 200)
+        self.reply.assert_awaited_once_with(
+            TOKEN, "test-reply", "連線測試成功：收到「下班打卡」指令。"
+        )
+        output.assert_called_once()
+        record = json.loads(output.call_args.args[0])
+        self.assertEqual(record["event"], "attendance_punch")
+        self.assertEqual(record["action"], "clock_out")
+
+    def test_punch_reports_a_sync_failure(self):
+        from src.google_sheets import SheetsSyncError
+
+        self.sync.side_effect = SheetsSyncError("Missing Sheets settings")
+        self.assertEqual(self.post([{
+            "type": "message",
+            "replyToken": "test-reply",
+            "message": {"type": "text", "text": "上班打卡"},
+        }]).status_code, 200)
+        self.reply.assert_awaited_once_with(
+            TOKEN, "test-reply", "已收到打卡，但無法儲存到 Google 試算表。請聯絡管理員。"
+        )
 
     def test_ignored_events(self):
         self.assertEqual(self.post([

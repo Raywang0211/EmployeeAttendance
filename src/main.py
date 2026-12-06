@@ -5,8 +5,14 @@ import json
 import logging
 import re
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
+
+if __package__:
+    from .google_sheets import SheetsSyncError, append_attendance
+else:
+    from google_sheets import SheetsSyncError, append_attendance
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 logger = logging.getLogger(__name__)
@@ -17,6 +23,47 @@ BUTTON_REPLIES = {
 }
 PUNCH_TEXT = re.compile(r"(上班打卡|下班打卡)(?:囉)?[!！。~～]*")
 TAIPEI_TIME = timezone(timedelta(hours=8))
+
+
+with Path(__file__).with_name("id.json").open(encoding="utf-8") as allowlist_file:
+    allowlist = json.load(allowlist_file)
+LINE_ROLES = {
+    user_id: role
+    for role in ("usr", "admin")
+    for user_id in allowlist[role]
+}
+
+
+def check_line_id(event: dict) -> str | None:
+    source = event.get("source")
+    user_id = source.get("userId") if isinstance(source, dict) else None
+    if isinstance(user_id, str) and user_id:
+        return LINE_ROLES.get(user_id)
+    return None
+
+
+def my_line_id_reply(event: dict) -> str | None:
+    if event.get("type") == "message":
+        message = event.get("message")
+        if not isinstance(message, dict) or message.get("type") != "text":
+            return None
+        text = message.get("text")
+        if not isinstance(text, str) or text.strip().casefold() != "確認我的id":
+            return None
+    elif event.get("type") == "postback":
+        postback = event.get("postback")
+        if not isinstance(postback, dict) or postback.get("data") != "action=my_id":
+            return None
+    else:
+        return None
+
+    source = event.get("source")
+    if not isinstance(source, dict) or source.get("type") != "user":
+        return "請在官方帳號的一對一聊天室使用「確認我的ID」。"
+    user_id = source.get("userId")
+    if not isinstance(user_id, str) or not user_id:
+        return "目前無法取得你的 LINE 使用者 ID。"
+    return f"你的 LINE 使用者 ID：{user_id}"
 
 
 async def send_reply(access_token: str, reply_token: str, text: str) -> None:
@@ -39,7 +86,7 @@ async def send_reply(access_token: str, reply_token: str, text: str) -> None:
         raise HTTPException(502, "LINE reply failed")
 
 
-def log_attendance(event: dict, action: str, label: str) -> None:
+async def record_attendance(env, event: dict, action: str, label: str) -> str:
     source = event.get("source")
     user_id = source.get("userId") if isinstance(source, dict) else None
     user_ref = (
@@ -67,27 +114,42 @@ def log_attendance(event: dict, action: str, label: str) -> None:
         "webhook_event_id": event_id if isinstance(event_id, str) else None,
         "is_redelivery": isinstance(delivery, dict) and delivery.get("isRedelivery") is True,
     }
-    print(json.dumps(record, ensure_ascii=False))
+    record["message"] = f"{label} {record['punched_at'] or record['received_at']} ({user_ref})"
+    serialized = json.dumps(record, ensure_ascii=False)
+    try:
+        from js import JSON, console
+    except ImportError:
+        print(serialized)
+    else:
+        console.log(JSON.parse(serialized))
+
+    try:
+        synced = await append_attendance(env, user_ref, punched_at or received_at, label)
+    except SheetsSyncError as error:
+        logger.warning("Attendance sync failed: %s", error)
+        return "已收到打卡，但無法儲存到 Google 試算表。請聯絡管理員。"
+    reply = f"連線測試成功：收到「{label}」指令"
+    if synced:
+        reply += "，已記錄到 Google 試算表"
+    return reply + "。"
 
 
-def clock_in(event: dict) -> str:
-    log_attendance(event, action="clock_in", label="上班打卡")
-    return "連線測試成功：收到「上班打卡」指令。"
+async def clock_in(env, event: dict) -> str:
+    return await record_attendance(env, event, action="clock_in", label="上班打卡")
 
 
-def clock_out(event: dict) -> str:
-    log_attendance(event, action="clock_out", label="下班打卡")
-    return "連線測試成功：收到「下班打卡」指令。"
+async def clock_out(env, event: dict) -> str:
+    return await record_attendance(env, event, action="clock_out", label="下班打卡")
 
 
-def handle_event(event: dict) -> str | None:
+async def handle_event(env, event: dict) -> str | None:
     if event.get("type") == "postback":
         postback = event.get("postback")
         data = postback.get("data") if isinstance(postback, dict) else None
         if data == "action=clock_in":
-            return clock_in(event)
+            return await clock_in(env, event)
         if data == "action=clock_out":
-            return clock_out(event)
+            return await clock_out(env, event)
         label = BUTTON_REPLIES.get(data) if isinstance(data, str) else None
         if label:
             return f"連線測試成功：收到「{label}」指令。"
@@ -100,8 +162,8 @@ def handle_event(event: dict) -> str | None:
                 punch = PUNCH_TEXT.fullmatch(text.strip())
                 if punch:
                     if punch[1] == "上班打卡":
-                        return clock_in(event)
-                    return clock_out(event)
+                        return await clock_in(env, event)
+                    return await clock_out(env, event)
                 # LINE's text message limit is 5,000 UTF-16 code units.
                 return text.encode("utf-16-le")[:10000].decode("utf-16-le", errors="ignore")
 
@@ -137,7 +199,12 @@ async def webhook(request: Request):
     for event in events:
         if not isinstance(event, dict) or event.get("mode") == "standby":
             continue
-        text = handle_event(event)
+        text = my_line_id_reply(event)
+        if text is None:
+            if check_line_id(event) is None:
+                text = "只限ray公司使用"
+            else:
+                text = await handle_event(env, event)
         reply_token = event.get("replyToken")
         if not isinstance(reply_token, str) or not reply_token:
             continue
