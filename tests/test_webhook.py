@@ -70,6 +70,35 @@ class WebhookTests(unittest.TestCase):
                     TOKEN, "test-reply", f"連線測試成功：收到「{label}」指令。"
                 )
 
+    def test_logs_only_verified_punches(self):
+        punch = {
+            "type": "postback",
+            "postback": {"data": "action=clock_in"},
+            "source": {"userId": "test-line-user"},
+            "timestamp": 1767225600000,
+            "webhookEventId": "test-event-id",
+            "deliveryContext": {"isRedelivery": True},
+            "replyToken": "test-reply",
+        }
+        clock_out = {**punch, "postback": {"data": "action=clock_out"}}
+        summary = {**punch, "postback": {"data": "action=month_summary"}}
+        body = json.dumps({"events": [punch]}).encode()
+        with patch("builtins.print") as output:
+            self.assertEqual(self.client.post("/webhook", content=body).status_code, 401)
+            output.assert_not_called()
+            self.assertEqual(self.post([punch, clock_out, summary]).status_code, 200)
+        lines = [call.args[0] for call in output.call_args_list]
+        logs = [json.loads(line) for line in lines]
+        self.assertEqual([record["action"] for record in logs], ["clock_in", "clock_out"])
+        self.assertEqual(logs[0]["event"], "attendance_punch")
+        self.assertEqual(logs[0]["punched_at"], "2026-01-01T08:00:00.000+08:00")
+        self.assertEqual(logs[0]["webhook_event_id"], "test-event-id")
+        self.assertTrue(logs[0]["is_redelivery"])
+        self.assertTrue(logs[0]["user_ref"])
+        self.assertEqual(logs[0]["user_ref"], logs[1]["user_ref"])
+        self.assertNotIn("test-line-user", lines[0])
+        self.assertNotIn("test-reply", lines[0])
+
     def test_echo(self):
         text = "打卡測試\n🙂"
         self.assertEqual(self.post([{

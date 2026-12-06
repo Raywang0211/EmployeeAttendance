@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import json
 import logging
+from datetime import datetime, timedelta, timezone
 
 from fastapi import FastAPI, HTTPException, Request
 
@@ -15,6 +16,8 @@ BUTTON_REPLIES = {
     "action=month_summary": "本月總覽",
     "action=today_hours": "本日總工時",
 }
+CLOCK_ACTIONS = {"action=clock_in": "clock_in", "action=clock_out": "clock_out"}
+TAIPEI_TIME = timezone(timedelta(hours=8))
 
 
 async def send_reply(access_token: str, reply_token: str, text: str) -> None:
@@ -35,6 +38,45 @@ async def send_reply(access_token: str, reply_token: str, text: str) -> None:
     if not response.ok:
         logger.warning("LINE Reply API returned HTTP %s", response.status)
         raise HTTPException(502, "LINE reply failed")
+
+
+def log_attendance(event: dict) -> None:
+    postback = event.get("postback")
+    if event.get("type") != "postback" or not isinstance(postback, dict):
+        return
+    data = postback.get("data")
+    action = CLOCK_ACTIONS.get(data) if isinstance(data, str) else None
+    if action is None:
+        return
+
+    source = event.get("source")
+    user_id = source.get("userId") if isinstance(source, dict) else None
+    user_ref = (
+        hashlib.sha256(user_id.encode()).hexdigest()[:16]
+        if isinstance(user_id, str) and user_id else None
+    )
+    received_at = datetime.now(TAIPEI_TIME)
+    timestamp = event.get("timestamp")
+    punched_at = None
+    if type(timestamp) is int and timestamp >= 0:
+        try:
+            punched_at = datetime.fromtimestamp(timestamp / 1000, TAIPEI_TIME)
+        except (OverflowError, OSError, ValueError):
+            pass
+
+    delivery = event.get("deliveryContext")
+    event_id = event.get("webhookEventId")
+    record = {
+        "event": "attendance_punch",
+        "action": action,
+        "label": BUTTON_REPLIES[data],
+        "punched_at": punched_at.isoformat(timespec="milliseconds") if punched_at else None,
+        "received_at": received_at.isoformat(timespec="milliseconds"),
+        "user_ref": user_ref,
+        "webhook_event_id": event_id if isinstance(event_id, str) else None,
+        "is_redelivery": isinstance(delivery, dict) and delivery.get("isRedelivery") is True,
+    }
+    print(json.dumps(record, ensure_ascii=False))
 
 
 def reply_text(event: dict) -> str | None:
@@ -85,6 +127,7 @@ async def webhook(request: Request):
     for event in events:
         if not isinstance(event, dict) or event.get("mode") == "standby":
             continue
+        log_attendance(event)
         reply_token = event.get("replyToken")
         if not isinstance(reply_token, str) or not reply_token:
             continue

@@ -2,3 +2,8 @@ name = "employeeattendance"
 main = "src/main.py"
 compatibility_date = "2026-09-02"
 compatibility_flags = ["python_workers"]
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+invocation_logs = false
