@@ -3,6 +3,9 @@ main = "src/main.py"
 compatibility_date = "2026-09-02"
 compatibility_flags = ["python_workers"]
 
+[secrets]
+required = ["LINE_CHANNEL_SECRET", "LINE_CHANNEL_ACCESS_TOKEN"]
+
 [observability.logs]
 enabled = true
 head_sampling_rate = 1
